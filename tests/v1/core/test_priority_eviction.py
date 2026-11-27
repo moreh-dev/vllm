@@ -2144,3 +2144,68 @@ class TestRetentionOnDuplicateReplacement:
         assert len(holds) == queue._MAX_HOLDS_PER_BLOCK
         assert "live" in holds and "expired" not in holds
         assert holds["live"].expiry == 100
+
+
+class TestExpectedReturn:
+    """Within one priority, the hold whose session returns last is evicted
+    first; holds without an expected return keep the LRU tiebreak."""
+
+    @staticmethod
+    def _hold(queue, block, priority, ret, scope="s", last_freed=0.0):
+        queue.apply_directives(
+            [block],
+            [
+                RetainDirective(
+                    priority=priority, start=0, end=16, expected_return_s=ret
+                )
+            ],
+            scope,
+            16,
+        )
+        assert queue.try_insert(block, last_freed_time=last_freed)
+
+    def test_farthest_return_evicted_first_at_equal_priority(self):
+        queue = PriorityEvictionQueue()
+        near, far = _make_block(1), _make_block(2)
+        self._hold(queue, near, 50, 10.0, last_freed=2.0)
+        self._hold(queue, far, 50, 100.0, last_freed=1.0)
+        assert queue.pop_lowest() is far
+        assert queue.pop_lowest() is near
+
+    def test_priority_still_dominates(self):
+        queue = PriorityEvictionQueue()
+        low_near, high_far = _make_block(1), _make_block(2)
+        self._hold(queue, low_near, 20, 1.0)
+        self._hold(queue, high_far, 80, 500.0)
+        assert queue.pop_lowest() is low_near
+
+    def test_without_return_order_is_lru(self):
+        queue = PriorityEvictionQueue()
+        older, newer = _make_block(1), _make_block(2)
+        self._hold(queue, newer, 50, None, last_freed=2.0)
+        self._hold(queue, older, 50, None, last_freed=1.0)
+        assert queue.pop_lowest() is older
+
+    def test_shared_block_uses_earliest_return(self):
+        queue = PriorityEvictionQueue()
+        shared, other = _make_block(1), _make_block(2)
+        self._hold(queue, shared, 50, 100.0, scope="a")
+        queue.suspend(shared)
+        self._hold(queue, shared, 50, 5.0, scope="b")
+        self._hold(queue, other, 50, 50.0, scope="c")
+        assert queue.pop_lowest() is other
+        assert queue.pop_lowest() is shared
+
+    def test_queued_block_repushed_when_return_changes(self):
+        queue = PriorityEvictionQueue()
+        a, b = _make_block(1), _make_block(2)
+        self._hold(queue, a, 50, 100.0)
+        self._hold(queue, b, 50, 50.0, scope="t")
+        # a's session now says it is coming back soon: b becomes the farthest.
+        queue.apply_directives(
+            [a],
+            [RetainDirective(priority=50, start=0, end=16, expected_return_s=1.0)],
+            "s",
+            16,
+        )
+        assert queue.pop_lowest() is b

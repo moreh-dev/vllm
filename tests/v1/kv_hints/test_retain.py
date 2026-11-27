@@ -330,3 +330,24 @@ def test_non_monotonic_action_dropped_alone_when_lenient():
     parsed = parse_retain_actions(env, strict=False)
     assert parsed is not None
     assert parsed.directives == (RetainDirective(priority=50, start=0, end=16),)
+
+
+def test_expected_return_parses():
+    env = _envelope(_retain([{"start": 0, "priority": 50, "expected_return_s": 12.5}]))
+    parsed = parse_retain_actions(env, strict=True)
+    assert parsed is not None
+    assert parsed.directives[0].expected_return_s == 12.5
+
+
+def test_expected_return_defaults_to_none():
+    env = _envelope(_retain([{"start": 0, "priority": 50}]))
+    parsed = parse_retain_actions(env, strict=True)
+    assert parsed is not None
+    assert parsed.directives[0].expected_return_s is None
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("inf"), True, "5"])
+def test_expected_return_rejects_bad_values(bad):
+    env = _envelope(_retain([{"start": 0, "priority": 50, "expected_return_s": bad}]))
+    with pytest.raises(ValueError, match="expected_return_s"):
+        parse_retain_actions(env, strict=True)

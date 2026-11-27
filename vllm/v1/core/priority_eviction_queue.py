@@ -23,6 +23,11 @@ from vllm.v1.kv_hints.retain import RetainDirective
 class ScopeHold:
     priority: int
     expiry: float | None
+    # Monotonic time the scope expects to reuse the block, None if unknown.
+    return_at: float | None = None
+
+
+_NO_RETURN = float("-inf")  # sorts first: unknown return is treated as farthest
 
 
 @dataclass(slots=True)
@@ -34,6 +39,9 @@ class RetentionMeta:
     last_freed_time: float = 0.0
     priority: int = 0
     expiry: float | None = None
+    # Heap rank within a priority: minus the earliest expected return among
+    # the holds at that priority, so the farthest return pops first.
+    rank: float = _NO_RETURN
 
     @classmethod
     def single(
@@ -56,8 +64,15 @@ class RetentionMeta:
         if not self.holds:
             self.priority = 0
             self.expiry = None
+            self.rank = _NO_RETURN
             return
         self.priority = max(h.priority for h in self.holds.values())
+        returns = [
+            h.return_at
+            for h in self.holds.values()
+            if h.priority == self.priority and h.return_at is not None
+        ]
+        self.rank = -min(returns) if returns else _NO_RETURN
         expiries = [h.expiry for h in self.holds.values()]
         self.expiry = (
             None
@@ -94,7 +109,7 @@ class PriorityEvictionQueue:
         # LRU path at upstream cost.
         self.ever_used = False
         self._meta: dict[int, RetentionMeta] = {}
-        self._heap: list[tuple[int, float, int, int, KVCacheBlock]] = []
+        self._heap: list[tuple[int, float, float, int, int, KVCacheBlock]] = []
         self._in_queue: set[int] = set()
         # Per-block generation counter. try_insert bumps it and stamps the
         # pushed tuple; pop_lowest skips tuples with a stale generation. Guards
@@ -152,7 +167,14 @@ class PriorityEvictionQueue:
         self._gen[block.block_id] = gen
         heapq.heappush(
             self._heap,
-            (meta.priority, meta.last_freed_time, gen, block.block_id, block),
+            (
+                meta.priority,
+                meta.rank,
+                meta.last_freed_time,
+                gen,
+                block.block_id,
+                block,
+            ),
         )
         # Every free of a protected block pushes a tuple and only pop_lowest
         # discards the stale ones. While the LRU list absorbs allocations no pop
@@ -169,7 +191,7 @@ class PriorityEvictionQueue:
         gen = self._gen
         in_queue = self._in_queue
         self._heap = [
-            t for t in self._heap if t[3] in in_queue and t[2] == gen.get(t[3])
+            t for t in self._heap if t[4] in in_queue and t[3] == gen.get(t[4])
         ]
         heapq.heapify(self._heap)
 
@@ -209,7 +231,7 @@ class PriorityEvictionQueue:
         callers must invoke release_expired() first. Returns None when no
         live entries remain."""
         while self._heap:
-            _, _, gen, block_id, block = heapq.heappop(self._heap)
+            _, _, _, gen, block_id, block = heapq.heappop(self._heap)
             if block_id not in self._in_queue:
                 continue
             if gen != self._gen.get(block_id):
@@ -246,14 +268,14 @@ class PriorityEvictionQueue:
                 continue  # refreshed, replaced or dropped since it was indexed
             if block_id not in self._in_queue:
                 continue  # referenced: try_insert drops it on the next free
-            old_priority = meta.priority
+            old_key = (meta.priority, meta.rank)
             del meta.holds[scope]
             meta.recompute()
             if not meta.holds:
                 self._in_queue.discard(block_id)
                 self._meta.pop(block_id, None)
                 drained.append(block_id)
-            elif meta.priority != old_priority:
+            elif (meta.priority, meta.rank) != old_key:
                 block = self._queued_block(block_id)
                 if block is not None:
                     self._push(block, meta)
@@ -264,8 +286,8 @@ class PriorityEvictionQueue:
         heap tuple (the queue does not keep a separate id -> block map)."""
         gen = self._gen.get(block_id)
         for t in self._heap:
-            if t[3] == block_id and t[2] == gen:
-                return t[4]
+            if t[4] == block_id and t[3] == gen:
+                return t[5]
         return None
 
     def unprotect(self, block_id: int) -> bool:
@@ -348,6 +370,7 @@ class PriorityEvictionQueue:
             token_end = token_start + block_size
             best_priority = -1
             best_duration: float | None = None
+            best_return: float | None = None
             for d in directives:
                 if d.end is not None and d.end <= token_start:
                     continue
@@ -356,6 +379,7 @@ class PriorityEvictionQueue:
                 if d.priority > best_priority:
                     best_priority = d.priority
                     best_duration = d.duration
+                    best_return = d.expected_return_s
 
             if best_priority < 0:
                 continue
@@ -372,7 +396,8 @@ class PriorityEvictionQueue:
                 continue
 
             expiry = now + best_duration if best_duration is not None else None
-            self._set_hold(block, scope, best_priority, expiry)
+            return_at = now + best_return if best_return is not None else None
+            self._set_hold(block, scope, best_priority, expiry, return_at)
             if had_priority is not None and best_priority < had_priority:
                 lowered.append((block, best_priority))
 
@@ -395,10 +420,10 @@ class PriorityEvictionQueue:
             return True, False
         if priority <= 0:
             return True, self._drop_hold(block, scope)
-        old_priority = meta.priority
+        old_key = (meta.priority, meta.rank)
         hold.priority = priority
         meta.recompute()
-        if meta.priority != old_priority and block.block_id in self._in_queue:
+        if (meta.priority, meta.rank) != old_key and block.block_id in self._in_queue:
             self._push(block, meta)
         return True, False
 
@@ -408,13 +433,14 @@ class PriorityEvictionQueue:
         scope: str | None,
         priority: int,
         expiry: float | None,
+        return_at: float | None = None,
     ) -> None:
         meta = self._meta.get(block.block_id)
         if meta is None:
             meta = RetentionMeta()
             self._meta[block.block_id] = meta
             self.ever_used = True
-        old_priority = meta.priority if meta.holds else -1
+        old_key = (meta.priority, meta.rank) if meta.holds else (-1, _NO_RETURN)
         hold = meta.holds.get(scope)
         if hold is None:
             if len(meta.holds) >= self._MAX_HOLDS_PER_BLOCK:
@@ -422,13 +448,14 @@ class PriorityEvictionQueue:
                 if meta.holds[weakest].priority >= priority:
                     return  # cannot raise the maximum; not worth a slot
                 del meta.holds[weakest]
-            meta.holds[scope] = ScopeHold(priority, expiry)
+            meta.holds[scope] = ScopeHold(priority, expiry, return_at)
         else:
             hold.priority = priority
             hold.expiry = expiry
+            hold.return_at = return_at
         meta.recompute()
         self._track_expiry(block.block_id, scope)
-        if meta.priority != old_priority and block.block_id in self._in_queue:
+        if (meta.priority, meta.rank) != old_key and block.block_id in self._in_queue:
             self._push(block, meta)
 
     def inherit_holds(self, source: KVCacheBlock, target: KVCacheBlock) -> None:
@@ -447,7 +474,7 @@ class PriorityEvictionQueue:
             target_meta = self._meta.get(target.block_id)
             if target_meta is not None and scope in target_meta.holds:
                 continue
-            self._set_hold(target, scope, hold.priority, hold.expiry)
+            self._set_hold(target, scope, hold.priority, hold.expiry, hold.return_at)
 
     def _drop_hold(self, block: KVCacheBlock, scope: str | None) -> bool:
         """Remove this scope's hold. Returns whether the block lost its last
@@ -455,11 +482,11 @@ class PriorityEvictionQueue:
         meta = self._meta.get(block.block_id)
         if meta is None or scope not in meta.holds:
             return False
-        old_priority = meta.priority
+        old_key = (meta.priority, meta.rank)
         del meta.holds[scope]
         if not meta.holds:
             return self.unprotect(block.block_id)
         meta.recompute()
-        if meta.priority != old_priority and block.block_id in self._in_queue:
+        if (meta.priority, meta.rank) != old_key and block.block_id in self._in_queue:
             self._push(block, meta)
         return False

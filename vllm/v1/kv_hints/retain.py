@@ -26,7 +26,9 @@ MAX_ACTIONS = 16
 MAX_DIRECTIVES = 128
 
 _RETAIN_ACTION_MAJOR = 1
-_DIRECTIVE_FIELDS = frozenset({"start", "end", "priority", "duration", "covers_output"})
+_DIRECTIVE_FIELDS = frozenset(
+    {"start", "end", "priority", "duration", "covers_output", "expected_return_s"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +39,9 @@ class RetainDirective:
     ``duration`` is seconds until the protection lapses, None for never. A
     ``covers_output`` directive has no position of its own: the engine
     resolves it to the generated tail once the prompt length is known.
+    `expected_return_s` is when, in seconds from now, the client expects to
+    reuse the range; among holds of equal priority the one whose return is
+    farthest is evicted first. None leaves the order to recency.
     """
 
     priority: int
@@ -44,6 +49,7 @@ class RetainDirective:
     end: int | None = None
     duration: float | None = None
     covers_output: bool = False
+    expected_return_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +101,20 @@ def _directive_from_payload(item: Any) -> RetainDirective:
             raise ValueError(message) from None
         if not (math.isfinite(duration) and 0 <= duration <= MAX_DURATION_S):
             raise ValueError(message)
+    return_val = item.get("expected_return_s")
+    expected_return_s: float | None = None
+    if return_val is not None:
+        message = (
+            f"expected_return_s must be null or a number in [0, {MAX_DURATION_S:g}]"
+        )
+        if isinstance(return_val, bool) or not isinstance(return_val, (int, float)):
+            raise ValueError(message)
+        expected_return_s = float(return_val)
+        if not (
+            math.isfinite(expected_return_s)
+            and 0 <= expected_return_s <= MAX_DURATION_S
+        ):
+            raise ValueError(message)
     covers_output = item.get("covers_output", False)
     if not isinstance(covers_output, bool):
         raise ValueError("covers_output must be a boolean")
@@ -106,6 +126,7 @@ def _directive_from_payload(item: Any) -> RetainDirective:
         end=end,
         duration=duration,
         covers_output=covers_output,
+        expected_return_s=expected_return_s,
     )
 
 
